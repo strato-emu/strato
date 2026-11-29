@@ -162,6 +162,10 @@ namespace skyline::service::socket {
          */
         Result Close(type::KSession &session, ipc::IpcRequest &request, ipc::IpcResponse &response);
 
+        /**
+         * @brief Creates an event counter from flags at offset 0 and an initial value at offset 8
+         * @return A successful IPC result with the descriptor or BSD error in the response
+         */
         Result EventFd(type::KSession &session, ipc::IpcRequest &request, ipc::IpcResponse &response);
 
         /**

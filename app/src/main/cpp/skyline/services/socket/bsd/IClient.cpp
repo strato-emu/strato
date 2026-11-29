@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include "IClient.h"
@@ -373,7 +374,33 @@ namespace skyline::service::socket {
     }
 
     Result IClient::EventFd(type::KSession &session, ipc::IpcRequest &request, ipc::IpcResponse &response) {
-        return PushBsdResult(response, 1, 0);
+        u32 flags{request.Pop<u32>()};
+        request.Skip<u32>();
+        u64 initialValue{request.Pop<u64>()};
+        constexpr u32 Semaphore{1};
+        constexpr u32 NonBlocking{4};
+        if ((flags & ~(Semaphore | NonBlocking)) || initialValue == std::numeric_limits<u64>::max())
+            return PushBsdResult(response, -1, EINVAL);
+
+        i32 hostFlags{};
+        if (flags & Semaphore)
+            hostFlags |= EFD_SEMAPHORE;
+        if (flags & NonBlocking)
+            hostFlags |= EFD_NONBLOCK;
+
+        i32 fd{eventfd(0, hostFlags)};
+        if (fd < 0)
+            return PushBsdResultErrno(response, fd);
+
+        if (initialValue) {
+            ssize_t result{::write(fd, &initialValue, sizeof(initialValue))};
+            if (result < 0) {
+                i32 errorCode{errno};
+                ::close(fd);
+                return PushBsdResult(response, -1, errorCode);
+            }
+        }
+        return PushBsdResult(response, fd, 0);
     }
 
     Result IClient::PushBsdResult(ipc::IpcResponse &response, i32 result, i32 errorCode) {
