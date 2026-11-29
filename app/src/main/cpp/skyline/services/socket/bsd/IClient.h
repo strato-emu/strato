@@ -18,6 +18,9 @@ namespace skyline::service::socket {
         RcvBuf = 0x1002, //!< Receive buffer size
         SndTimeo = 0x1005, //!< Blocking send timeout
         RcvTimeo = 0x1006, //!< Blocking receive timeout
+        Error = 0x1007, //!< Retrieves and clears the pending socket error
+        Type = 0x1008, //!< Retrieves the socket type
+        NoOffload = 0x4000, //!< Disables socket offload when setting this option
     };
 
     /**
@@ -179,11 +182,12 @@ namespace skyline::service::socket {
         Result PushBsdResultErrno(ipc::IpcResponse &response, i64 result);
 
         /**
-         * @brief Translates a supported guest socket-level option
+         * @brief Translates a supported option at its guest protocol level
+         * @param level The Horizon protocol level
          * @param optionName The guest option identifier
          * @return The host option identifier, or -1 for an unsupported option
          */
-        i32 GetOption(OptionName optionName);
+        i32 GetOption(i32 level, OptionName optionName);
 
         SERVICE_DECL(
             SFUNC(0x0, IClient, RegisterClient),

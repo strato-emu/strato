@@ -7,6 +7,7 @@
 #include <limits>
 #include <vector>
 #include <fcntl.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -25,6 +26,34 @@ namespace skyline::service::socket {
             u8 padding[8]; //!< Reserved bytes
         };
         static_assert(sizeof(BsdSockAddrIn) == 0x10);
+
+        /**
+         * @brief Translates the supported Horizon message flags to Linux
+         * @param flags The guest message flags
+         * @return Host flags, or -1 when no equivalent has been established
+         */
+        i32 GetMessageFlags(u32 flags) {
+            constexpr u32 SupportedFlags{0x1 | 0x2 | 0x4 | 0x8 | 0x40 | 0x80 | 0x20000};
+            if (flags & ~SupportedFlags)
+                return -1;
+
+            i32 hostFlags{};
+            if (flags & 0x1)
+                hostFlags |= MSG_OOB;
+            if (flags & 0x2)
+                hostFlags |= MSG_PEEK;
+            if (flags & 0x4)
+                hostFlags |= MSG_DONTROUTE;
+            if (flags & 0x8)
+                hostFlags |= MSG_EOR;
+            if (flags & 0x40)
+                hostFlags |= MSG_WAITALL;
+            if (flags & 0x80)
+                hostFlags |= MSG_DONTWAIT;
+            if (flags & 0x20000)
+                hostFlags |= MSG_NOSIGNAL;
+            return hostFlags;
+        }
 
         /**
          * @brief Converts a guest IPv4 address without changing its network byte order
@@ -77,11 +106,23 @@ namespace skyline::service::socket {
 
     Result IClient::Socket(type::KSession &session, ipc::IpcRequest &request, ipc::IpcResponse &response) {
         i32 domain{request.Pop<i32>()};
-        i32 type{request.Pop<i32>()};
+        u32 guestType{request.Pop<u32>()};
         i32 protocol{request.Pop<i32>()};
-        i32 fd{::socket(domain, type, protocol)};
+        constexpr u32 CloseOnExecution{0x10000000};
+        constexpr u32 NonBlocking{0x20000000};
+        constexpr u32 TypeMask{0x0FFFFFFF};
+        if (guestType & ~(TypeMask | CloseOnExecution | NonBlocking))
+            return PushBsdResult(response, -1, EINVAL);
+
+        i32 hostType{static_cast<i32>(guestType & TypeMask)};
+        if (guestType & CloseOnExecution)
+            hostType |= SOCK_CLOEXEC;
+        if (guestType & NonBlocking)
+            hostType |= SOCK_NONBLOCK;
+
+        i32 fd{::socket(domain, hostType, protocol)};
         i32 errorCode{fd < 0 ? errno : 0};
-        LOGI("File Descriptor {} with Domain {}, Type {}, Protocol {}", fd, domain, type, protocol);
+        LOGI("File Descriptor {} with Domain {}, Type {}, Protocol {}", fd, domain, guestType, protocol);
         if (fd < 0)
             LOGE("Error creating socket: {}", strerror(errorCode));
         return PushBsdResult(response, fd, errorCode);
@@ -124,7 +165,9 @@ namespace skyline::service::socket {
 
     Result IClient::Recv(type::KSession &session, ipc::IpcRequest &request, ipc::IpcResponse &response) {
         i32 fd{request.Pop<i32>()};
-        i32 flags{request.Pop<i32>()};
+        i32 flags{GetMessageFlags(request.Pop<u32>())};
+        if (flags < 0)
+            return PushBsdResult(response, -1, EOPNOTSUPP);
 
         ssize_t result{recv(fd, request.outputBuf.at(0).data(), request.outputBuf.at(0).size(), flags)};
         return PushBsdResultErrno(response, result);
@@ -132,7 +175,12 @@ namespace skyline::service::socket {
 
     Result IClient::RecvFrom(type::KSession &session, ipc::IpcRequest &request, ipc::IpcResponse &response) {
         i32 fd{request.Pop<i32>()};
-        i32 flags{request.Pop<i32>()};
+        i32 flags{GetMessageFlags(request.Pop<u32>())};
+        if (flags < 0) {
+            PushBsdResult(response, -1, EOPNOTSUPP);
+            response.Push<u32>(0);
+            return {};
+        }
 
         sockaddr_in address{};
         socklen_t addressLength{sizeof(address)};
@@ -145,7 +193,9 @@ namespace skyline::service::socket {
 
     Result IClient::Send(type::KSession &session, ipc::IpcRequest &request, ipc::IpcResponse &response) {
         i32 fd{request.Pop<i32>()};
-        i32 flags{request.Pop<i32>()};
+        i32 flags{GetMessageFlags(request.Pop<u32>())};
+        if (flags < 0)
+            return PushBsdResult(response, -1, EOPNOTSUPP);
 
         ssize_t result{send(fd, request.inputBuf.at(0).data(), request.inputBuf.at(0).size(), flags)};
         return PushBsdResultErrno(response, result);
@@ -153,7 +203,9 @@ namespace skyline::service::socket {
 
     Result IClient::SendTo(type::KSession &session, ipc::IpcRequest &request, ipc::IpcResponse &response) {
         i32 fd{request.Pop<i32>()};
-        i32 flags{request.Pop<i32>()};
+        i32 flags{GetMessageFlags(request.Pop<u32>())};
+        if (flags < 0)
+            return PushBsdResult(response, -1, EOPNOTSUPP);
 
         auto message{request.inputBuf.at(0)};
         auto addressBuffer{request.inputBuf.at(1)};
@@ -224,11 +276,17 @@ namespace skyline::service::socket {
         i32 fd{request.Pop<i32>()};
         i32 level{request.Pop<i32>()};
         OptionName optionName{request.Pop<OptionName>()};
+        i32 option{GetOption(level, optionName)};
+        if (option < 0) {
+            PushBsdResult(response, -1, ENOPROTOOPT);
+            response.Push<u32>(0);
+            return {};
+        }
         if (level == 0xFFFF)
             level = SOL_SOCKET;
 
         socklen_t optionLength{static_cast<socklen_t>(request.outputBuf.at(0).size())};
-        i32 result{getsockopt(fd, level, GetOption(optionName), request.outputBuf.at(0).data(), &optionLength)};
+        i32 result{getsockopt(fd, level, option, request.outputBuf.at(0).data(), &optionLength)};
         PushBsdResultErrno(response, result);
         response.Push<u32>(result < 0 ? 0 : optionLength);
         return {};
@@ -245,17 +303,43 @@ namespace skyline::service::socket {
         i32 fd{request.Pop<i32>()};
         i32 cmd{request.Pop<i32>()};
         i32 arg{request.Pop<i32>()};
-        i32 result{fcntl(fd, cmd, arg)};
-        return PushBsdResultErrno(response, result);
+        constexpr i32 GuestNonBlocking{0x800};
+        i32 status{fcntl(fd, F_GETFL)};
+        if (status < 0)
+            return PushBsdResultErrno(response, status);
+
+        switch (cmd) {
+            case 3:
+                return PushBsdResult(response, (status & O_NONBLOCK) ? GuestNonBlocking : 0, 0);
+            case 4:
+                return PushBsdResultErrno(response, fcntl(fd, F_SETFL, (status & ~O_NONBLOCK) | ((arg & GuestNonBlocking) ? O_NONBLOCK : 0)));
+            default:
+                return PushBsdResult(response, -1, EOPNOTSUPP);
+        }
     }
 
     Result IClient::SetSockOpt(type::KSession &session, ipc::IpcRequest &request, ipc::IpcResponse &response) {
         i32 fd{request.Pop<i32>()};
         i32 level{request.Pop<i32>()};
         OptionName optionName{request.Pop<OptionName>()};
+        auto value{request.inputBuf.at(0)};
+        if (level == 0xFFFF && optionName == OptionName::NoOffload) {
+            if (value.size() < sizeof(i32))
+                return PushBsdResult(response, -1, EINVAL);
+
+            // The backend has no socket offload to disable. Validate the socket without storing synthetic state.
+            i32 socketType{};
+            socklen_t typeLength{sizeof(socketType)};
+            return PushBsdResultErrno(response, getsockopt(fd, SOL_SOCKET, SO_TYPE, &socketType, &typeLength));
+        }
+
+        i32 option{GetOption(level, optionName)};
+        if (option < 0)
+            return PushBsdResult(response, -1, ENOPROTOOPT);
         if (level == 0xFFFF)
             level = SOL_SOCKET;
-        i32 result{setsockopt(fd, level, GetOption(optionName), request.inputBuf.at(0).data(), static_cast<socklen_t>(request.inputBuf.at(0).size()))};
+
+        i32 result{setsockopt(fd, level, option, value.data(), static_cast<socklen_t>(value.size()))};
         return PushBsdResultErrno(response, result);
     }
 
@@ -308,7 +392,12 @@ namespace skyline::service::socket {
         return PushBsdResult(response, static_cast<i32>(result), errorCode);
     }
 
-    i32 IClient::GetOption(OptionName optionName) {
+    i32 IClient::GetOption(i32 level, OptionName optionName) {
+        if (level == IPPROTO_TCP && static_cast<u32>(optionName) == 1)
+            return TCP_NODELAY;
+        if (level != 0xFFFF)
+            return -1;
+
         switch (optionName) {
             case OptionName::ReuseAddr: return SO_REUSEADDR;
             case OptionName::Broadcast: return SO_BROADCAST;
@@ -317,6 +406,8 @@ namespace skyline::service::socket {
             case OptionName::RcvBuf: return SO_RCVBUF;
             case OptionName::SndTimeo: return SO_SNDTIMEO;
             case OptionName::RcvTimeo: return SO_RCVTIMEO;
+            case OptionName::Error: return SO_ERROR;
+            case OptionName::Type: return SO_TYPE;
             default: return -1;
         }
     }
